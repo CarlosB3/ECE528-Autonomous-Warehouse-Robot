@@ -1,12 +1,13 @@
 
 /**
  * @file main.c
- * @brief ECE 528 Autonomous Warehouse Delivery Robot.
+ * @brief ECE 528/L Autonomous Warehouse Delivery Robot.
  *
- * Phase 1-8: Working navigation and delivery detection.
- * Phase 9: Two 90-degree left turns after the delivery pause.
+ * Phases 1-9: Verified delivery navigation and 180-degree turnaround.
+ * Phase 10A: Return along station branch, turn right at the main
+ *            corridor, move forward briefly, and stop for testing.
  *
- * Phase 10 (return HOME) is not enabled yet.
+ * Phase 10B: HOME marker detection is NOT enabled yet.
  */
 
 #include <string.h>
@@ -23,40 +24,64 @@
 #include "inc/BLE_UART.h"
 #include "inc/Bumper_Switches.h"
 
-// Existing motor and line-following settings.
+// Existing motor control settings.
 #define PWM_NOMINAL              2500
 #define PWM_CORRECTION           1000
 #define POSITION_GAIN_DIVISOR      48
 
-// Original Lab 3 turning settings for Station C.
-#define TURN_90_MIN_MS           180
-#define TURN_180_MIN_MS          550
-#define TURN_TIMEOUT_MS         1800
+// Original Lab 3 turn settings for Station C.
+#define TURN_90_MIN_MS            180
+#define TURN_180_MIN_MS           550
+#define TURN_TIMEOUT_MS          1800
 
 // Verified Station A/B maneuver.
-#define AB_TURN_MS              1200
-#define AB_FORWARD_MS           200
+#define AB_TURN_MS               1200
+#define AB_FORWARD_MS             200
 
-#define CORNER_IGNORE_MS         130
-#define CROSS_INTERSECTION_MS    180
-#define MIN_BRANCH_MS            350
-#define MIN_RETURN_MS           1500
-#define DEAD_END_SAMPLES           3
-#define TURN_CENTER_SAMPLES        2
+#define CORNER_IGNORE_MS          130
+#define CROSS_INTERSECTION_MS     180
+#define MIN_BRANCH_MS             350
+#define MIN_RETURN_MS            1500
+#define DEAD_END_SAMPLES            3
+#define TURN_CENTER_SAMPLES         2
 #define JUNCTION_CONFIRM_SAMPLES    2
 #define JUNCTION_CLEAR_SAMPLES      8
 #define JUNCTION_MIN_INTERVAL_MS  300
 
-// Phase 7/8: Delivery marker and pause.
+// Verified delivery detection and pause.
 #define DELIVERY_BRANCH_CONFIRM_SAMPLES  3
 #define DELIVERY_MARKER_CONFIRM_SAMPLES  3
 #define DELIVERY_PAUSE_MS             3000
 
-// NEW - Phase 9 turnaround.
-// Each left-turn stage is initially calibrated to 1200 ms.
-// The pause separates the two 90-degree stages.
+// Verified Phase 9 turnaround.
 #define DELIVERY_TURN_90_MS          1200
 #define DELIVERY_TURN_SETTLE_MS       150
+
+// ============================================================
+// NEW - Phase 10A return navigation settings.
+// ============================================================
+
+// Move away from the delivery marker before checking sensors.
+#define RETURN_EXIT_MARKER_MS            200
+
+// Confirm the station branch before looking for the junction.
+#define RETURN_BRANCH_CONFIRM_SAMPLES      3
+
+// Stop if the robot cannot acquire the return branch.
+#define RETURN_BRANCH_ACQUIRE_MS        3000
+
+// Require two consecutive junction readings.
+#define RETURN_JUNCTION_CONFIRM_SAMPLES   2
+
+// Maximum time allowed to reach the main corridor.
+#define RETURN_JUNCTION_TIMEOUT_MS    12000
+
+// Initial right-turn test duration.
+// This has NOT been physically calibrated.
+#define RETURN_RIGHT_TURN_MS            1200
+
+// Move forward briefly after the right turn.
+#define RETURN_FORWARD_MS                200
 
 static uint32_t Timer_A1_ms_elapsed = 0;
 
@@ -108,7 +133,7 @@ static uint32_t last_turn_finish_ms = 0;
 static uint8_t dead_end_count = 0;
 static uint8_t turn_center_count = 0;
 
-// Existing A/B maneuver states.
+// Existing Station A/B maneuver states.
 typedef enum
 {
     AB_IDLE,
@@ -145,31 +170,43 @@ static volatile uint8_t warehouse_run_enabled = 0;
 static volatile uint8_t warehouse_stop_latched = 0;
 static volatile uint8_t warehouse_collision_latched = 0;
 
-// Phase 7-9: Delivery and turnaround states.
-
 typedef enum
 {
     DELIVERY_WAIT_FOR_BRANCH,
     DELIVERY_SEARCH_FOR_MARKER,
     DELIVERY_PAUSING,
-
-    // NEW - Phase 9.
     DELIVERY_FIRST_LEFT_90,
     DELIVERY_SETTLING,
     DELIVERY_SECOND_LEFT_90,
     DELIVERY_TURN_COMPLETE
-
 } Delivery_Phase;
 
-static Delivery_Phase delivery_phase = DELIVERY_WAIT_FOR_BRANCH;
+static Delivery_Phase delivery_phase =
+    DELIVERY_WAIT_FOR_BRANCH;
 
 static uint8_t delivery_branch_count = 0;
 static uint8_t delivery_marker_count = 0;
 
 static uint32_t delivery_pause_start_ms = 0;
-
-// Timer used for the two turnaround stages.
 static uint32_t delivery_turn_stage_start_ms = 0;
+
+typedef enum
+{
+    RETURN_NOT_STARTED,
+    RETURN_EXIT_MARKER,
+    RETURN_FIND_BRANCH,
+    RETURN_FOLLOW_BRANCH,
+    RETURN_TURN_RIGHT,
+    RETURN_MOVE_FORWARD,
+    RETURN_COMPLETE,
+    RETURN_FAILED
+} Return_State;
+
+static Return_State return_state = RETURN_NOT_STARTED;
+
+static uint32_t return_stage_start_ms = 0;
+static uint8_t return_branch_count = 0;
+static uint8_t return_junction_count = 0;
 
 void Detect_Line_Position(uint8_t data)
 {
@@ -273,7 +310,8 @@ void Line_Follower_Controller(uint8_t data)
     position = Reflectance_Sensor_Position(data);
 
     correction =
-        (position * PWM_CORRECTION) / POSITION_GAIN_DIVISOR;
+        (position * PWM_CORRECTION) /
+        POSITION_GAIN_DIVISOR;
 
     if (correction > PWM_CORRECTION)
     {
@@ -318,8 +356,6 @@ static void Start_Turn(Turn_State requested_turn)
         Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
     }
 }
-
-// Existing verified Station A/B maneuver
 
 static void Start_AB_Maneuver(void)
 {
@@ -476,8 +512,6 @@ static void Follow_Track(uint8_t data)
     }
 }
 
-
-// Existing warehouse junction counting
 static void Count_Warehouse_Junctions(uint8_t data)
 {
     uint8_t junction_detected;
@@ -531,6 +565,177 @@ static void Count_Warehouse_Junctions(uint8_t data)
     }
 }
 
+static void Execute_Return_10A(uint8_t data)
+{
+    uint32_t elapsed =
+        Timer_A1_ms_elapsed - return_stage_start_ms;
+
+    uint8_t junction =
+        Is_T_Intersection(data) ||
+        Is_Left_Corner(data) ||
+        Is_Right_Corner(data);
+
+    if (return_state == RETURN_NOT_STARTED)
+    {
+        return_state = RETURN_EXIT_MARKER;
+
+        return_stage_start_ms = Timer_A1_ms_elapsed;
+
+        return_branch_count = 0;
+        return_junction_count = 0;
+
+        Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        return;
+    }
+
+    if (return_state == RETURN_EXIT_MARKER)
+    {
+        if (elapsed < RETURN_EXIT_MARKER_MS)
+        {
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            return_state = RETURN_FIND_BRANCH;
+
+            return_stage_start_ms = Timer_A1_ms_elapsed;
+
+            Line_Follower_Controller(data);
+        }
+
+        return;
+    }
+
+    if (return_state == RETURN_FIND_BRANCH)
+    {
+        if (((data & 0x18u) != 0u) && !junction)
+        {
+            if (return_branch_count <
+                RETURN_BRANCH_CONFIRM_SAMPLES)
+            {
+                return_branch_count++;
+            }
+
+            if (return_branch_count >=
+                RETURN_BRANCH_CONFIRM_SAMPLES)
+            {
+                return_state = RETURN_FOLLOW_BRANCH;
+
+                return_stage_start_ms =
+                    Timer_A1_ms_elapsed;
+
+                return_junction_count = 0;
+            }
+        }
+        else
+        {
+            return_branch_count = 0;
+        }
+
+        // Safety timeout if the branch cannot be acquired.
+        if (elapsed >= RETURN_BRANCH_ACQUIRE_MS)
+        {
+            return_state = RETURN_FAILED;
+            Motor_Stop();
+        }
+        else
+        {
+            Line_Follower_Controller(data);
+        }
+
+        return;
+    }
+
+    if (return_state == RETURN_FOLLOW_BRANCH)
+    {
+        if (junction)
+        {
+            if (return_junction_count <
+                RETURN_JUNCTION_CONFIRM_SAMPLES)
+            {
+                return_junction_count++;
+            }
+        }
+        else
+        {
+            return_junction_count = 0;
+        }
+
+        // The main corridor junction has been confirmed.
+        if (return_junction_count >=
+            RETURN_JUNCTION_CONFIRM_SAMPLES)
+        {
+            return_state = RETURN_TURN_RIGHT;
+
+            return_stage_start_ms = Timer_A1_ms_elapsed;
+
+            Motor_Right(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else if (elapsed >= RETURN_JUNCTION_TIMEOUT_MS)
+        {
+            // Safety stop if the junction cannot be found.
+            return_state = RETURN_FAILED;
+
+            Motor_Stop();
+        }
+        else
+        {
+            // Existing proportional line following.
+            Line_Follower_Controller(data);
+        }
+
+        return;
+    }
+
+    if (return_state == RETURN_TURN_RIGHT)
+    {
+        if (elapsed < RETURN_RIGHT_TURN_MS)
+        {
+            Motor_Right(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            return_state = RETURN_MOVE_FORWARD;
+
+            return_stage_start_ms = Timer_A1_ms_elapsed;
+
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        }
+
+        return;
+    }
+
+    if (return_state == RETURN_MOVE_FORWARD)
+    {
+        if (elapsed < RETURN_FORWARD_MS)
+        {
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            return_state = RETURN_COMPLETE;
+
+            Motor_Stop();
+        }
+
+        return;
+    }
+
+    Motor_Stop();
+
+    if (return_state == RETURN_COMPLETE)
+    {
+        // Red LED indicates the return turn completed.
+        LED1_Output(0x01);
+    }
+    else
+    {
+        // Red plus RGB indicates a return-navigation failure.
+        LED1_Output(0x01);
+        LED2_Output(0x07);
+    }
+}
+
 void Navigation_Controller(uint8_t data)
 {
     if (!warehouse_run_enabled)
@@ -548,7 +753,6 @@ void Navigation_Controller(uint8_t data)
         return;
     }
 
-    // Phase 8: Stop for three seconds at the delivery marker.
     if (delivery_phase == DELIVERY_PAUSING)
     {
         Motor_Stop();
@@ -566,21 +770,17 @@ void Navigation_Controller(uint8_t data)
 
         return;
     }
-    // Rotate for the configured interval.
-    // Reflectance readings are ignored during this movement.
 
     if (delivery_phase == DELIVERY_FIRST_LEFT_90)
     {
         if ((Timer_A1_ms_elapsed -
-             delivery_turn_stage_start_ms) <
-            DELIVERY_TURN_90_MS)
+             delivery_turn_stage_start_ms)
+            < DELIVERY_TURN_90_MS)
         {
             Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
         }
         else
         {
-            // First rotation finished.
-            // Briefly stop before the second rotation.
             delivery_phase = DELIVERY_SETTLING;
 
             delivery_turn_stage_start_ms =
@@ -592,15 +792,13 @@ void Navigation_Controller(uint8_t data)
         return;
     }
 
-    // NEW PHASE 9 - BRIEF STOP BETWEEN TWO LEFT TURNS.
-
     if (delivery_phase == DELIVERY_SETTLING)
     {
         Motor_Stop();
 
         if ((Timer_A1_ms_elapsed -
-             delivery_turn_stage_start_ms) >=
-            DELIVERY_TURN_SETTLE_MS)
+             delivery_turn_stage_start_ms)
+            >= DELIVERY_TURN_SETTLE_MS)
         {
             delivery_phase = DELIVERY_SECOND_LEFT_90;
 
@@ -613,20 +811,16 @@ void Navigation_Controller(uint8_t data)
         return;
     }
 
-    // NEW PHASE 9 - SECOND LEFT 90-DEGREE TURN.
-
-
     if (delivery_phase == DELIVERY_SECOND_LEFT_90)
     {
         if ((Timer_A1_ms_elapsed -
-             delivery_turn_stage_start_ms) <
-            DELIVERY_TURN_90_MS)
+             delivery_turn_stage_start_ms)
+            < DELIVERY_TURN_90_MS)
         {
             Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
         }
         else
         {
-            // Second rotation finished.
             delivery_phase = DELIVERY_TURN_COMPLETE;
 
             Motor_Stop();
@@ -635,12 +829,9 @@ void Navigation_Controller(uint8_t data)
         return;
     }
 
-    // NEW PHASE 9 - TURNAROUND FINISHED.
-
     if (delivery_phase == DELIVERY_TURN_COMPLETE)
     {
-        Motor_Stop();
-        LED1_Output(0x01);
+        Execute_Return_10A(data);
         return;
     }
 
@@ -655,9 +846,6 @@ void Navigation_Controller(uint8_t data)
         Execute_Turn(data);
         return;
     }
-
-    // Phase 7: Delivery T-marker detection - unchanged.
-    // Only examine delivery markers after the selected station turn has completed.
 
     if ((navigation_state == EXPLORE_MAZE) &&
         (warehouse_turn_requested == 2u))
@@ -679,6 +867,7 @@ void Navigation_Controller(uint8_t data)
                     DELIVERY_BRANCH_CONFIRM_SAMPLES)
                 {
                     delivery_phase = DELIVERY_SEARCH_FOR_MARKER;
+
                     delivery_marker_count = 0;
                 }
             }
@@ -764,14 +953,12 @@ void Navigation_Controller(uint8_t data)
 
                 if (warehouse_active_destination <= 2u)
                 {
-                    // Stations A/B:
-                    // Verified 1200 ms turn plus 200 ms forward.
+                    // A/B: Existing verified timed maneuver.
                     Start_AB_Maneuver();
                 }
                 else
                 {
-                    // Station C:
-                    // Original Lab 3 sensor-based turning.
+                    // C: Existing Lab 3 sensor-based turn.
                     Start_Turn(TURN_LEFT_90);
                 }
             }
@@ -783,9 +970,7 @@ void Navigation_Controller(uint8_t data)
             break;
         }
 
-        // Lab 3 maze states.
-        // These remain unchanged and are not part of the
-        // current warehouse delivery sequence.
+     //Lab 3 Code
 
         case EXPLORE_INTERSECTION:
         {
@@ -820,6 +1005,7 @@ void Navigation_Controller(uint8_t data)
                          Is_Right_Corner(data)))
                     {
                         intersection_phase = RIGHT_BRANCH_OUT;
+
                         phase_start_ms = Timer_A1_ms_elapsed;
 
                         dead_end_count = 0;
@@ -930,11 +1116,10 @@ void Timer_A1_Periodic_Task(void)
         uint8_t data = Reflectance_Sensor_End();
 
         Detect_Line_Position(data);
+
         Navigation_Controller(data);
     }
 }
-
-//Bumper logic to stop motor
 
 static void Bumper_Collision_Handler(uint8_t bumper_state)
 {
@@ -968,7 +1153,7 @@ int main(void)
 
     Bumper_Switches_Init(&Bumper_Collision_Handler);
 
-    // Latch any bumper pressed at startup.
+    // Latch a bumper that is already pressed at startup.
     {
         uint8_t initial_bumper_state = Bumper_Read();
 
@@ -977,6 +1162,8 @@ int main(void)
             Bumper_Collision_Handler(initial_bumper_state);
         }
     }
+
+    // SysTick remains disabled.
 
     Timer_A1_Interrupt_Init(
         &Timer_A1_Periodic_Task,
