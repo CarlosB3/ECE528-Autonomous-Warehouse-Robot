@@ -74,6 +74,15 @@
 #define HOME_REJOIN_TIMEOUT_MS      3000
 #define HOME_RETURN_TIMEOUT_MS     25000
 
+#define HOME_DEPARTURE_TURN_MS     DELIVERY_TURN_90_MS
+#define HOME_DEPARTURE_SETTLE_MS   DELIVERY_TURN_SETTLE_MS
+#define HOME_DEPARTURE_FORWARD_MS  200
+#define HOME_DEPARTURE_ARM_MIN_MS  800
+#define HOME_DEPARTURE_CLEAR_MS    350
+#define HOME_DEPARTURE_TIMEOUT_MS  5000
+#define HOME_DEPARTURE_CENTER_SAMPLES 5
+#define HOME_DEPARTURE_LOST_SAMPLES 3
+
 static uint32_t Timer_A1_ms_elapsed = 0;
 
 typedef enum
@@ -160,6 +169,8 @@ static volatile uint8_t warehouse_active_destination = 0;
 static volatile uint8_t warehouse_run_enabled = 0;
 static volatile uint8_t warehouse_stop_latched = 0;
 static volatile uint8_t warehouse_collision_latched = 0;
+static volatile uint8_t warehouse_home_ready = 1;
+static volatile uint8_t warehouse_home_needs_turn = 0;
 
 // Existing delivery and turnaround FSM.
 typedef enum
@@ -212,6 +223,24 @@ static uint32_t return_home_start_ms = 0;
 static uint8_t return_home_center_count = 0;
 static uint8_t return_home_bar_count = 0;
 static uint8_t return_home_gap_count = 0;
+
+typedef enum
+{
+    HOME_DEPARTURE_IDLE,
+    HOME_DEPARTURE_FIRST_LEFT,
+    HOME_DEPARTURE_SETTLING,
+    HOME_DEPARTURE_SECOND_LEFT,
+    HOME_DEPARTURE_FORWARD,
+    HOME_DEPARTURE_REACQUIRE,
+    HOME_DEPARTURE_FAILED
+} Home_Departure_State;
+
+static Home_Departure_State home_departure_state = HOME_DEPARTURE_IDLE;
+static uint32_t home_departure_stage_start_ms = 0;
+static uint32_t home_departure_forward_start_ms = 0;
+static uint32_t home_departure_last_wide_ms = 0;
+static uint8_t home_departure_center_count = 0;
+static uint8_t home_departure_lost_count = 0;
 
 void Detect_Line_Position(uint8_t data)
 {
@@ -597,6 +626,173 @@ static uint8_t Is_Home_Normal_Line(uint8_t data)
            !Is_Right_Corner(data);
 }
 
+static void Enter_Home_Waiting(void)
+{
+    Motor_Stop();
+    warehouse_run_enabled = 0;
+    warehouse_home_ready = 1;
+    warehouse_home_needs_turn = 1;
+    ble_selected_destination = 0;
+    LED1_Output(0x01);
+}
+
+static void Fail_Home_Departure(void)
+{
+    home_departure_state = HOME_DEPARTURE_FAILED;
+    navigation_error = 1;
+    navigation_state = FINISHED;
+    Motor_Stop();
+}
+
+static void Execute_Home_Departure(uint8_t data)
+{
+    uint32_t elapsed = Timer_A1_ms_elapsed - home_departure_stage_start_ms;
+
+    if (home_departure_state == HOME_DEPARTURE_FIRST_LEFT)
+    {
+        if (elapsed < HOME_DEPARTURE_TURN_MS)
+        {
+            Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            home_departure_state = HOME_DEPARTURE_SETTLING;
+            home_departure_stage_start_ms = Timer_A1_ms_elapsed;
+            Motor_Stop();
+        }
+        return;
+    }
+
+    if (home_departure_state == HOME_DEPARTURE_SETTLING)
+    {
+        if (elapsed < HOME_DEPARTURE_SETTLE_MS)
+        {
+            Motor_Stop();
+        }
+        else
+        {
+            home_departure_state = HOME_DEPARTURE_SECOND_LEFT;
+            home_departure_stage_start_ms = Timer_A1_ms_elapsed;
+            Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        return;
+    }
+
+    if (home_departure_state == HOME_DEPARTURE_SECOND_LEFT)
+    {
+        if (elapsed < HOME_DEPARTURE_TURN_MS)
+        {
+            Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            home_departure_state = HOME_DEPARTURE_FORWARD;
+            home_departure_stage_start_ms = Timer_A1_ms_elapsed;
+            home_departure_forward_start_ms = Timer_A1_ms_elapsed;
+            home_departure_last_wide_ms = Timer_A1_ms_elapsed;
+            home_departure_center_count = 0;
+            home_departure_lost_count = 0;
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        return;
+    }
+
+    if (home_departure_state == HOME_DEPARTURE_FORWARD)
+    {
+        if (data == 0xFFu || Is_T_Intersection(data) ||
+            Is_Left_Corner(data) || Is_Right_Corner(data))
+        {
+            home_departure_last_wide_ms = Timer_A1_ms_elapsed;
+        }
+
+        if (elapsed < HOME_DEPARTURE_FORWARD_MS)
+        {
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+        }
+        else
+        {
+            home_departure_state = HOME_DEPARTURE_REACQUIRE;
+            home_departure_stage_start_ms = Timer_A1_ms_elapsed;
+            Follow_Main_Corridor_Home(data);
+        }
+        return;
+    }
+
+    if (home_departure_state == HOME_DEPARTURE_REACQUIRE)
+    {
+        if (elapsed >= HOME_DEPARTURE_TIMEOUT_MS)
+        {
+            Fail_Home_Departure();
+            return;
+        }
+
+        if (data == 0xFFu || Is_T_Intersection(data) ||
+            Is_Left_Corner(data) || Is_Right_Corner(data))
+        {
+            home_departure_last_wide_ms = Timer_A1_ms_elapsed;
+            home_departure_center_count = 0;
+            home_departure_lost_count = 0;
+            Motor_Forward(PWM_NOMINAL, PWM_NOMINAL);
+            return;
+        }
+
+        if (data == DEAD_END)
+        {
+            home_departure_center_count = 0;
+            if (home_departure_lost_count < HOME_DEPARTURE_LOST_SAMPLES)
+            {
+                home_departure_lost_count++;
+            }
+            if (home_departure_lost_count >= HOME_DEPARTURE_LOST_SAMPLES)
+            {
+                Fail_Home_Departure();
+            }
+            else
+            {
+                Motor_Stop();
+            }
+            return;
+        }
+
+        home_departure_lost_count = 0;
+
+        if (Is_Home_Normal_Line(data) &&
+            (Timer_A1_ms_elapsed - home_departure_forward_start_ms) >=
+                HOME_DEPARTURE_ARM_MIN_MS &&
+            (Timer_A1_ms_elapsed - home_departure_last_wide_ms) >=
+                HOME_DEPARTURE_CLEAR_MS)
+        {
+            if (home_departure_center_count < HOME_DEPARTURE_CENTER_SAMPLES)
+            {
+                home_departure_center_count++;
+            }
+        }
+        else
+        {
+            home_departure_center_count = 0;
+        }
+
+        if (home_departure_center_count >= HOME_DEPARTURE_CENTER_SAMPLES)
+        {
+            home_departure_state = HOME_DEPARTURE_IDLE;
+            warehouse_route_armed = 1;
+            warehouse_center_count = 3;
+            junction_detect_count = 0;
+            junction_clear_count = 0;
+            junction_latched = 0;
+            last_junction_ms = Timer_A1_ms_elapsed;
+            phase_start_ms = Timer_A1_ms_elapsed;
+            Line_Follower_Controller(data);
+            return;
+        }
+
+        Line_Follower_Controller(data);
+        return;
+    }
+
+    Motor_Stop();
+}
+
 static void Execute_Return_Home(uint8_t data)
 {
     uint32_t elapsed =
@@ -870,8 +1066,7 @@ static void Execute_Return_Home(uint8_t data)
             {
                 return_state = RETURN_COMPLETE;
 
-                Motor_Stop();
-                LED1_Output(0x01);
+                Enter_Home_Waiting();
                 return;
             }
         }
@@ -903,6 +1098,17 @@ void Navigation_Controller(uint8_t data)
     if (!warehouse_run_enabled)
     {
         Motor_Stop();
+        if (warehouse_home_ready && warehouse_home_needs_turn &&
+            !warehouse_stop_latched)
+        {
+            LED1_Output(0x01);
+        }
+        return;
+    }
+
+    if (home_departure_state != HOME_DEPARTURE_IDLE)
+    {
+        Execute_Home_Departure(data);
         return;
     }
 
@@ -1278,6 +1484,55 @@ static void Bumper_Collision_Handler(uint8_t bumper_state)
     Motor_Stop();
 }
 
+static void Reset_Mission_For_New_Destination(void)
+{
+    navigation_state = EXPLORE_MAZE;
+    intersection_phase = LEFT_BRANCH_OUT;
+    turn_state = NO_TURN;
+    navigation_error = 0;
+
+    phase_start_ms = Timer_A1_ms_elapsed;
+    turn_start_ms = Timer_A1_ms_elapsed;
+    last_turn_finish_ms = Timer_A1_ms_elapsed;
+    dead_end_count = 0;
+    turn_center_count = 0;
+    branch_line_seen = 0;
+
+    warehouse_ab_state = AB_IDLE;
+    warehouse_ab_stage_start_ms = 0;
+    warehouse_junction_count = 0;
+    warehouse_sensor_data = 0;
+    junction_detect_count = 0;
+    junction_clear_count = 0;
+    junction_latched = 0;
+    last_junction_ms = Timer_A1_ms_elapsed;
+    warehouse_turn_requested = 0;
+    warehouse_route_armed = 0;
+    warehouse_center_count = 0;
+
+    delivery_phase = DELIVERY_WAIT_FOR_BRANCH;
+    delivery_branch_count = 0;
+    delivery_marker_count = 0;
+    delivery_pause_start_ms = 0;
+    delivery_turn_stage_start_ms = 0;
+
+    return_state = RETURN_NOT_STARTED;
+    return_stage_start_ms = 0;
+    return_branch_count = 0;
+    return_junction_count = 0;
+    return_home_start_ms = 0;
+    return_home_center_count = 0;
+    return_home_bar_count = 0;
+    return_home_gap_count = 0;
+
+    home_departure_state = HOME_DEPARTURE_IDLE;
+    home_departure_stage_start_ms = 0;
+    home_departure_forward_start_ms = 0;
+    home_departure_last_wide_ms = 0;
+    home_departure_center_count = 0;
+    home_departure_lost_count = 0;
+}
+
 int main(void)
 {
     char BLE_UART_Buffer[BLE_UART_BUFFER_SIZE] = {0};
@@ -1356,15 +1611,37 @@ int main(void)
         }
         else if (strcmp(BLE_UART_Buffer, "START") == 0)
         {
-            if ((ble_selected_destination != 0) &&
+            uint8_t started = 0;
+            DisableInterrupts();
+
+            if ((ble_selected_destination != 0u) &&
                 !warehouse_run_enabled &&
-                !warehouse_stop_latched)
+                warehouse_home_ready &&
+                !warehouse_stop_latched &&
+                !warehouse_collision_latched)
             {
-                warehouse_active_destination =
-                    ble_selected_destination;
+                uint8_t needs_turn = warehouse_home_needs_turn;
+
+                Reset_Mission_For_New_Destination();
+                warehouse_active_destination = ble_selected_destination;
+                warehouse_home_ready = 0;
+                warehouse_home_needs_turn = 0;
+
+                if (needs_turn)
+                {
+                    home_departure_state = HOME_DEPARTURE_FIRST_LEFT;
+                    home_departure_stage_start_ms = Timer_A1_ms_elapsed;
+                    Motor_Left(PWM_NOMINAL, PWM_NOMINAL);
+                }
 
                 warehouse_run_enabled = 1;
+                started = 1;
+            }
 
+            EnableInterrupts();
+
+            if (started)
+            {
                 BLE_UART_OutString("STARTED\r\n");
             }
         }
