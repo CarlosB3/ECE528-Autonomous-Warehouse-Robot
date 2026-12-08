@@ -160,7 +160,7 @@ The `STOP` command can be used to halt the robot. Reset the MSP432 and repositio
 
 ### Demonstration Video
 
-[Autonomous Warehouse Delivery Robot Demonstration](INSERT_YOUTUBE_URL_HERE)
+[Autonomous Warehouse Delivery Robot Demonstration](https://youtu.be/s4-7kuBCpqs)
 
 The video demonstrates Bluetooth destination selection, autonomous navigation, delivery, and return HOME.
 
