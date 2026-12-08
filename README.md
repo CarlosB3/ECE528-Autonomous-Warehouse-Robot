@@ -8,9 +8,7 @@ Fall 2026
 
 ## 1. Project Overview
 
-The objective of this project was to develop a miniature automated guided vehicle (AGV) capable of transporting a small payload to one of three delivery stations using the TI-RSLK MAX and MSP432P401R microcontroller.
-
-The robot follows a predefined black tape path, navigates to a destination selected through Bluetooth, and autonomously returns to HOME after completing a delivery.
+The objective of this project was to develop a miniature automated guided vehicle (AGV) capable of autonomously navigating to one of three simulated warehouse delivery stations using the TI-RSLK MAX and MSP432P401R microcontroller.
 
 ![Autonomous Warehouse Delivery Robot](images/robot.jpg)
 
